@@ -29,9 +29,57 @@ jobs:
       - name: Set up Pages
         uses: actions/configure-pages@v5
       - name: Upload site
+        id: upload
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
       - name: Deploy site
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/github-script@v7
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        with:
+          script: |
+            // Use the confirmed upload ID to avoid the artifact-list visibility race.
+            const artifactId = Number(process.env.ARTIFACT_ID);
+            if (!Number.isSafeInteger(artifactId) || artifactId <= 0) {
+              throw new Error('Upload did not return a valid artifact ID');
+            }
+            const { data } = await github.request('POST /repos/{owner}/{repo}/pages/deployments', {
+              ...context.repo,
+              artifact_id: artifactId,
+              pages_build_version: context.sha,
+              oidc_token: await core.getIDToken()
+            });
+            const deploymentId = data.id || data.status_url?.split('/').pop() || context.sha;
+            core.setOutput('page_url', data.page_url);
+            const terminal = new Set(['deployment_failed', 'deployment_content_failed', 'deployment_cancelled', 'deployment_lost']);
+            const deadline = Date.now() + 600000;
+            let interval = 5000;
+            let errors = 0;
+            while (Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, interval));
+              let state;
+              try {
+                const response = await github.request('GET /repos/{owner}/{repo}/pages/deployments/{deployment_id}', {
+                  ...context.repo, deployment_id: deploymentId
+                });
+                state = response.data.status;
+                errors = 0;
+              } catch (error) {
+                if (++errors >= 10) throw new Error('Unable to read Pages deployment status');
+                core.warning('Pages status temporarily unavailable; retrying');
+                continue;
+              }
+              core.info('Pages status: ' + state);
+              if (state === 'succeed') {
+                core.setOutput('status', 'succeed');
+                return;
+              }
+              if (terminal.has(state)) throw new Error('Pages deployment ended: ' + state);
+              interval = Math.min(30000, Math.round(interval * 1.5));
+            }
+            await github.request('POST /repos/{owner}/{repo}/pages/deployments/{deployment_id}/cancel', {
+              ...context.repo, deployment_id: deploymentId
+            });
+            throw new Error('Pages deployment exceeded ten minutes');
